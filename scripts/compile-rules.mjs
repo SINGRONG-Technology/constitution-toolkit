@@ -1,0 +1,304 @@
+#!/usr/bin/env node
+// compile-rules.mjs — Parse RULES.md, validate schema, emit deterministic artifacts.
+//
+// Usage:
+//   node scripts/compile-rules.mjs              # compile to .compiled/
+//   node scripts/compile-rules.mjs --check      # validate only, no emit (CI mode)
+//   node scripts/compile-rules.mjs --rules=PATH # custom rules file
+//
+// Pure Node.js. No external dependencies. Designed to be forked.
+//
+// SPDX-License-Identifier: MIT
+// (c) 2026 Shinrong Technology Co., Ltd.
+
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(__dirname, "..");
+
+const args = process.argv.slice(2);
+const checkOnly = args.includes("--check");
+const rulesArg = args.find((a) => a.startsWith("--rules="));
+const rulesPath = rulesArg
+  ? resolve(rulesArg.slice("--rules=".length))
+  : resolve(repoRoot, "RULES.md");
+const outDir = resolve(repoRoot, ".compiled");
+
+// ---------- Schema definition ----------
+const REQUIRED_FIELDS = [
+  "id",
+  "title",
+  "severity",
+  "detect",
+  "exemption",
+  "compiled_to",
+];
+const VALID_SEVERITY = ["redline", "must-ask", "warn"];
+const VALID_DETECT = ["lint", "ci-gate", "cron", "schema"];
+const VALID_EXEMPTION = ["none", "pr-body", "frontmatter", "commit-msg"];
+
+// ---------- Parser ----------
+function parseRules(markdown) {
+  // Split into sections by `## ` headings.
+  const lines = markdown.split(/\r?\n/);
+  const sections = [];
+  let current = null;
+  for (const line of lines) {
+    if (line.startsWith("## ")) {
+      if (current) sections.push(current);
+      current = { heading: line.slice(3).trim(), body: [] };
+    } else if (current) {
+      current.body.push(line);
+    }
+  }
+  if (current) sections.push(current);
+
+  const rules = [];
+  for (const section of sections) {
+    // Skip the schema-reference section.
+    if (/schema reference/i.test(section.heading)) continue;
+
+    const text = section.body.join("\n");
+    const fenceMatch = text.match(/```yaml\s*\n([\s\S]*?)\n```/);
+    if (!fenceMatch) continue;
+    const yaml = parseSimpleYaml(fenceMatch[1]);
+    if (!yaml.id) continue;
+    rules.push({
+      ...yaml,
+      heading: section.heading,
+      prose: text.replace(fenceMatch[0], "").trim(),
+    });
+  }
+  return rules;
+}
+
+// Minimal YAML parser for flat key: value records. No nesting, no arrays.
+// We deliberately avoid pulling in js-yaml to keep this forkable without npm install.
+function parseSimpleYaml(text) {
+  const out = {};
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const idx = line.indexOf(":");
+    if (idx < 0) continue;
+    const key = line.slice(0, idx).trim();
+    let value = line.slice(idx + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+// ---------- Validation ----------
+function validate(rule) {
+  const errors = [];
+  for (const field of REQUIRED_FIELDS) {
+    if (!rule[field]) errors.push(`missing field: ${field}`);
+  }
+  if (rule.severity && !VALID_SEVERITY.includes(rule.severity)) {
+    errors.push(
+      `invalid severity '${rule.severity}' (must be one of ${VALID_SEVERITY.join(", ")})`,
+    );
+  }
+  if (rule.detect && !VALID_DETECT.includes(rule.detect)) {
+    errors.push(
+      `invalid detect '${rule.detect}' (must be one of ${VALID_DETECT.join(", ")})`,
+    );
+  }
+  if (rule.exemption && !VALID_EXEMPTION.includes(rule.exemption)) {
+    errors.push(
+      `invalid exemption '${rule.exemption}' (must be one of ${VALID_EXEMPTION.join(", ")})`,
+    );
+  }
+  if (
+    rule.id &&
+    !/^[A-Za-z0-9-]{1,16}$/.test(rule.id)
+  ) {
+    errors.push(
+      `invalid id '${rule.id}' (letters, digits, dashes, max 16 chars)`,
+    );
+  }
+  // Redlines may only have exemption: none or frontmatter.
+  // PR-body and commit-msg exemptions are substring-attackable (see KM-089).
+  // Frontmatter is per-file and version-controlled — auditable.
+  if (
+    rule.severity === "redline" &&
+    !["none", "frontmatter"].includes(rule.exemption)
+  ) {
+    errors.push(
+      `redline severity must have exemption: 'none' or 'frontmatter' (found '${rule.exemption}'). PR-body and commit-msg exemptions are substring-attackable.`,
+    );
+  }
+  return errors;
+}
+
+// ---------- Emit targets ----------
+function buildManifest(rules) {
+  return {
+    schemaVersion: 1,
+    generatedAt: new Date().toISOString(),
+    rules: rules.map((r) => ({
+      id: r.id,
+      title: r.title,
+      severity: r.severity,
+      detect: r.detect,
+      exemption: r.exemption,
+      compiled_to: r.compiled_to,
+      heading: r.heading,
+    })),
+  };
+}
+
+function buildCheckScript(rules) {
+  const lines = [
+    "#!/usr/bin/env bash",
+    "# Auto-generated by compile-rules.mjs. Do not edit by hand.",
+    "# Re-run `node scripts/compile-rules.mjs` to regenerate.",
+    "set -euo pipefail",
+    "",
+    'echo "constitution-toolkit: running compiled checks"',
+    "FAIL=0",
+    "",
+  ];
+  for (const rule of rules) {
+    lines.push(`# ${rule.id} (${rule.severity}, ${rule.detect}) — ${rule.title}`);
+    lines.push(`echo "[check] ${rule.id} ${rule.detect} ..."`);
+    // The actual detection bodies are intentionally stubbed in this seed repo.
+    // Forkers replace each stub with a real check appropriate to their codebase.
+    lines.push(
+      `# TODO(fork): implement ${rule.detect} check for ${rule.id} (compiled_to=${rule.compiled_to})`,
+    );
+    lines.push("");
+  }
+  lines.push('if [ "$FAIL" -ne 0 ]; then');
+  lines.push('  echo "constitution-toolkit: $FAIL rule violation(s)" >&2');
+  lines.push("  exit 1");
+  lines.push("fi");
+  lines.push('echo "constitution-toolkit: all checks passed"');
+  return lines.join("\n");
+}
+
+function buildEslintConfig(rules) {
+  const lintRules = rules.filter((r) => r.detect === "lint");
+  return {
+    schemaVersion: 1,
+    generatedAt: new Date().toISOString(),
+    note: "Stub ESLint config produced by compile-rules.mjs. Forkers map each rule.id to a real ESLint rule body in their project.",
+    rules: lintRules.map((r) => ({
+      ruleId: r.id,
+      severity:
+        r.severity === "redline"
+          ? "error"
+          : r.severity === "must-ask"
+            ? "error"
+            : "warn",
+      title: r.title,
+      compiled_to: r.compiled_to,
+    })),
+  };
+}
+
+function buildGithubWorkflow(rules) {
+  const gateRules = rules.filter(
+    (r) => r.detect === "ci-gate" || r.detect === "schema",
+  );
+  return [
+    "# Auto-generated by compile-rules.mjs. Do not edit by hand.",
+    "name: Compiled CI Gates",
+    "on:",
+    "  pull_request:",
+    "  workflow_dispatch:",
+    "jobs:",
+    "  compiled-gates:",
+    "    runs-on: ubuntu-latest",
+    "    steps:",
+    "      - uses: actions/checkout@v4",
+    "      - uses: actions/setup-node@v4",
+    "        with:",
+    "          node-version: '20'",
+    "      - name: Re-compile rules",
+    "        run: node scripts/compile-rules.mjs --check",
+    ...gateRules.flatMap((r) => [
+      `      - name: ${r.id} — ${r.title}`,
+      `        run: |`,
+      `          echo "[ci-gate] ${r.id} (${r.severity}) compiled_to=${r.compiled_to}"`,
+      `          # TODO(fork): implement detection for ${r.id} here`,
+    ]),
+  ].join("\n");
+}
+
+// ---------- Main ----------
+function main() {
+  if (!existsSync(rulesPath)) {
+    console.error(`compile-rules: cannot find rules at ${rulesPath}`);
+    process.exit(2);
+  }
+  const markdown = readFileSync(rulesPath, "utf8");
+  const rules = parseRules(markdown);
+
+  if (rules.length === 0) {
+    console.error(
+      "compile-rules: parsed 0 rules. Check that RULES.md has ```yaml fenced blocks under each `## ` section.",
+    );
+    process.exit(2);
+  }
+
+  // Validate every rule.
+  let failed = false;
+  const seenIds = new Set();
+  for (const rule of rules) {
+    const errors = validate(rule);
+    if (errors.length > 0) {
+      console.error(`✗ ${rule.heading || rule.id}:`);
+      for (const e of errors) console.error(`    - ${e}`);
+      failed = true;
+    }
+    if (seenIds.has(rule.id)) {
+      console.error(`✗ duplicate rule id: ${rule.id}`);
+      failed = true;
+    }
+    seenIds.add(rule.id);
+  }
+  if (failed) {
+    console.error(
+      "\ncompile-rules: validation failed. No artifacts emitted.",
+    );
+    process.exit(1);
+  }
+
+  console.log(`compile-rules: validated ${rules.length} rule(s) — schema OK`);
+
+  if (checkOnly) return;
+
+  // Emit artifacts.
+  mkdirSync(outDir, { recursive: true });
+  const manifest = buildManifest(rules);
+  writeFileSync(
+    resolve(outDir, "rules-manifest.json"),
+    JSON.stringify(manifest, null, 2) + "\n",
+  );
+  writeFileSync(resolve(outDir, "check.sh"), buildCheckScript(rules) + "\n");
+  writeFileSync(
+    resolve(outDir, "eslint-rules.json"),
+    JSON.stringify(buildEslintConfig(rules), null, 2) + "\n",
+  );
+  writeFileSync(
+    resolve(outDir, "ci-gates.generated.yml"),
+    buildGithubWorkflow(rules) + "\n",
+  );
+
+  console.log(`compile-rules: emitted artifacts to ${outDir}/`);
+  console.log("  - rules-manifest.json");
+  console.log("  - check.sh");
+  console.log("  - eslint-rules.json");
+  console.log("  - ci-gates.generated.yml");
+}
+
+main();
